@@ -23,7 +23,8 @@ license=("GPL-2.0-or-later")
 # into the image, and add_binary fails the build without it.
 depends=("mkinitcpio" "tailscale")
 optdepends=("jq: node key expiry checking in setup-initcpio-tailscale --check"
-  "binutils: UKI inspection in setup-initcpio-tailscale --check")
+  "binutils: UKI inspection in setup-initcpio-tailscale --check"
+  "tpm2-tss: sealing the node key and SSH host keys to the TPM")
 install=mkinitcpio-tailscale.install
 source=("initcpio-hooks-tailscale"
   "initcpio-install-tailscale"

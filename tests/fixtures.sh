@@ -115,3 +115,22 @@ fixtures_write() {
 		install -m600 -t "$TS_SETUPDIR/ssh" "$FIXTURE_SRC/ssh/"ssh_host_*_key
 	fi
 }
+
+# fixtures_seal
+#
+# Turns the fixture into a sealed setup, the way 'setup-initcpio-tailscale
+# --seal' leaves one: SEAL= in default.env and a <file>.enc next to the node
+# key and every host key. The install hook only copies sealed files, so they
+# stand in as random bytes here; tests/04-boot.sh seals for real, against a
+# software TPM. Pristine copies go to $FIXTURE_SRC as with the plain files.
+fixtures_seal() {
+	local f rel
+	printf 'SEAL="yes"\nSEAL_PCRS="7"\n' >>"$FIXTURE_SRC/default.env"
+	printf 'SEAL="yes"\nSEAL_PCRS="7"\n' >>"$TS_SETUPDIR/default.env"
+	for f in "$TS_SETUPDIR/tailscaled.state" "$TS_SETUPDIR"/ssh/ssh_host_*_key; do
+		[[ -e $f ]] || continue
+		rel=${f#"$TS_SETUPDIR"/}
+		head -c 512 /dev/urandom >"$FIXTURE_SRC/$rel.enc"
+		install -m600 "$FIXTURE_SRC/$rel.enc" "$f.enc"
+	done
+}

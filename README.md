@@ -19,7 +19,8 @@ forwarding, no firewall holes, no SSH server for the rest of the world to knock
 on. Who may reach the machine is decided by your tailnet ACLs and can be
 narrowed to the initrd device alone; see [Security
 considerations](#security-considerations), which also covers the trade-off of
-keeping a node key in an unencrypted initramfs.
+keeping a node key in an unencrypted initramfs, and [Sealing the keys to the
+TPM](#sealing-the-keys-to-the-tpm) for machines that can avoid it.
 
 Tailscale's built-in SSH server is enabled by default, so no separate `dropbear`
 or `tinyssh` is needed; see [Tailscale SSH server](#tailscale-ssh-server). Both
@@ -322,13 +323,68 @@ your headscale users. This is not a theoretical
 combination: the test suite boots every scenario against a throwaway
 headscale, so the path you are on is the one CI exercises.
 
+## Sealing the keys to the TPM
+
+On a machine with a TPM 2.0 the node key and the Tailscale SSH host keys can
+travel in the image encrypted, as [systemd credentials][creds] that only this
+machine's TPM will open:
+
+```sh
+sudo setup-initcpio-tailscale --seal
+sudo mkinitcpio -P
+setup-initcpio-tailscale --check
+```
+
+`--seal` writes a sealed copy next to each key (`tailscaled.state.enc`,
+`ssh/ssh_host_*_key.enc`) and sets `SEAL="yes"` in `default.env`. From then
+on the hook puts only the sealed copies into the image, under
+`/etc/credstore.encrypted`, and refuses to build when one is missing or older
+than the key it stands for. At boot they are unsealed into the initramfs'
+own memory, where `tailscaled` uses them as before: through
+`LoadCredentialEncrypted=` on a systemd image, through `systemd-creds` from
+the runtime hook on a busybox one. `--check` fails for any image that still
+carries a key in plain text, such as one built before sealing.
+
+The plain files stay in `/etc/initcpio/tailscale`, on your encrypted root and
+never in an image. They are what a reseal starts from, and registering again
+with `setup-initcpio-tailscale` reseals on its own.
+
+**PCRs.** The keys are bound to PCR 7 by default, the Secure Boot state, so
+the TPM opens them only while the firmware reports the same Secure Boot
+configuration as when they were sealed. Pick other PCRs with `--seal=0+7`
+(the list goes straight to `systemd-creds --tpm2-pcrs=`), or bind to the
+TPM alone with `--seal=`. Whatever you bind to, plan for it to change:
+
+- A firmware update changes PCR 0, and a change to the Secure Boot keys or
+  to Secure Boot itself changes PCR 7.
+- After such a change the initrd node cannot unseal its key and does not
+  come up, so remote unlocking is gone until you reseal. The rest of the
+  boot is unaffected.
+- So reseal right after the change, from the booted system, with
+  `sudo setup-initcpio-tailscale --seal && sudo mkinitcpio -P`, before the
+  next reboot that has to be remote. A firmware update that only takes
+  effect on the next boot has to be resealed after that boot, at the
+  console.
+
+A sealed key proves nothing about the image it is in: anyone who can boot
+the machine into something else with the same PCR values can unseal it. PCR
+7 holds against booting a different, unsigned system when Secure Boot is
+enforced with your own keys; it holds against far less without Secure Boot.
+
+**Requirements.** `systemd-creds` (part of systemd) and `tpm2-tss` on the
+machine that seals and builds. To go back to plain copies, set `SEAL=""` in
+`default.env` and rebuild.
+
 ## Security considerations
 
 The initrd node's key sits unencrypted in the initramfs: it has to, since the
 image uses it before anything is unlocked. Anyone who can read your boot
 partition can copy it and join your tailnet as `homeserver-initrd`. So give
 that node as little as possible: it should accept your SSH session and never
-be able to open a connection of its own.
+be able to open a connection of its own. On a machine with a TPM, [sealing the
+keys](#sealing-the-keys-to-the-tpm) takes them out of the image's plain text
+altogether; the advice below still applies, since a sealed key is only as
+safe as the PCR state it is bound to.
 
 Tailscale's access rules make that possible, in two steps.
 
@@ -438,3 +494,4 @@ the boot scenarios, how releases are cut -- is in
 [3]: https://wiki.archlinux.org/title/dm-crypt/Encrypting_an_entire_system#Configuring_mkinitcpio_2
 [4]: https://wiki.archlinux.org/title/Dm-crypt/Specialties#Remote_unlocking_of_root_(or_other)_partition
 [5]: https://aur.archlinux.org/packages/mkinitcpio-utils
+[creds]: https://systemd.io/CREDENTIALS/

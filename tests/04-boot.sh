@@ -32,6 +32,13 @@
 #              the volume. Root logins come from dropbear, registered --no-ssh,
 #              since headscale cannot grant one over Tailscale SSH; every
 #              Tailscale SSH scenario proves that path reads /etc/profile
+#   sealed     systemd, with the node key and host keys sealed to a software
+#              TPM (swtpm) by --seal: the image carries only the sealed
+#              copies, and the node still comes online as itself
+#   sealedbb   the same on busybox, where the runtime hook unseals
+#   sealedpcr  systemd, sealed against PCR 7 before the firmware measured
+#              into it: the boot changes the PCR, so the keys must stay shut
+#              and the node offline -- the PCR binding is real, not advice
 #
 # The first two register with Tailscale SSH, which is what the setup helper
 # does when left alone. The dropbear scenario is what proves the --no-ssh
@@ -46,7 +53,8 @@
 #
 #   --installed         test /usr/lib/initcpio/... and /usr/bin/setup-initcpio-tailscale
 #                       from the built package instead of the working tree
-#   systemd | busybox | dropbear | kerneltun | dropbeartun | luks
+#   systemd | busybox | dropbear | kerneltun | dropbeartun | luks |
+#   sealed | sealedbb | sealedpcr
 #                       boot only the named scenarios (or set BOOT_SCENARIOS)
 # shellcheck source-path=SCRIPTDIR
 set -uo pipefail
@@ -87,8 +95,12 @@ declare -A SC_HOOKS=(
 	[kerneltun]='base udev testnet tailscale testuser'
 	[dropbeartun]='base udev testnet tailscale testuser testdropbear'
 	[luks]='base systemd testnet tailscale testdropbear sd-encrypt'
+	[sealed]='base systemd testnet tailscale testuser'
+	[sealedbb]='base udev testnet tailscale testuser'
+	[sealedpcr]='base systemd testnet tailscale testuser'
 )
-declare -A SC_SUFFIX=([systemd]=sd [busybox]=bb [dropbear]=db [kerneltun]=kt [dropbeartun]=dt [luks]=lk)
+declare -A SC_SUFFIX=([systemd]=sd [busybox]=bb [dropbear]=db [kerneltun]=kt [dropbeartun]=dt [luks]=lk
+	[sealed]=se [sealedbb]=sb [sealedpcr]=sp)
 declare -A SC_ROOT=(
 	[systemd]=deadbeef-0000-0000-0000-000000000001
 	[busybox]=deadbeef-0000-0000-0000-000000000002
@@ -97,6 +109,9 @@ declare -A SC_ROOT=(
 	[dropbeartun]=deadbeef-0000-0000-0000-000000000005
 	# The LUKS header's UUID, named on the command line by rd.luks.name=.
 	[luks]=deadbeef-0000-0000-0000-000000000006
+	[sealed]=deadbeef-0000-0000-0000-000000000007
+	[sealedbb]=deadbeef-0000-0000-0000-000000000008
+	[sealedpcr]=deadbeef-0000-0000-0000-000000000009
 )
 # Where root= points when it is not the bogus UUID: the luks scenario mounts
 # the mapping its volume unlocks to, which systemd-cryptsetup exempts from the
@@ -114,6 +129,22 @@ declare -A SC_SETUP_ARGS=(
 	# about it alone when the user chose it.
 	[dropbeartun]='--no-ssh --tun --netfilter-mode=off'
 	[luks]='--no-ssh'
+	[sealed]=''
+	[sealedbb]=''
+	[sealedpcr]=''
+)
+# Scenarios sealed with --seal=<value> once registered, each against its own
+# swtpm. Empty binds to the TPM alone: the guest's firmware measures into the
+# PCRs as it boots, so a PCR list sealed from out here could never match --
+# which is exactly what sealedpcr is for.
+declare -A SC_SEAL=(
+	[sealed]=''
+	[sealedbb]=''
+	[sealedpcr]=7
+)
+# Scenarios whose node must never come online.
+declare -A SC_OFFLINE=(
+	[sealedpcr]=1
 )
 # Scenarios registered with the tagged pre-auth key. Only one that runs its own
 # ssh server: the Tailscale SSH policy above grants logins to ci@'s nodes, and
@@ -146,6 +177,11 @@ declare -A SC_CONSOLE=(
 	# The passphrase prompt holds the console, and systemd prints no further
 	# status lines under it -- so only the start of the job ever shows here.
 	[luks]='Starting Tailscale node agent'
+	[sealed]='Started Tailscale node agent|tailscaled'
+	[sealedbb]='Starting Tailscale'
+	# The refusal itself, which the journal only shows on the console when
+	# forwarded there (SC_APPEND below).
+	[sealedpcr]='tailscaled.service: TPM policy does not match current system state'
 )
 
 # mkinitcpio's init drops into an interactive rescue shell once it gives up on
@@ -160,6 +196,9 @@ declare -A SC_APPEND=(
 	[kerneltun]="rootdelay=$((BOOT_TIMEOUT + 120))"
 	[dropbeartun]="rootdelay=$((BOOT_TIMEOUT + 120))"
 	[luks]="rd.luks.name=deadbeef-0000-0000-0000-000000000006=cryptci"
+	[sealed]=''
+	[sealedbb]="rootdelay=$((BOOT_TIMEOUT + 120))"
+	[sealedpcr]='systemd.journald.forward_to_console=1'
 )
 
 USE_INSTALLED=0
@@ -167,13 +206,13 @@ SCENARIOS=()
 for arg in "$@"; do
 	case $arg in
 	--installed) USE_INSTALLED=1 ;;
-	systemd | busybox | dropbear | kerneltun | dropbeartun | luks) SCENARIOS+=("$arg") ;;
-	*) die "unknown argument: $arg (expected --installed, systemd, busybox, dropbear, kerneltun, dropbeartun or luks)" ;;
+	systemd | busybox | dropbear | kerneltun | dropbeartun | luks | sealed | sealedbb | sealedpcr) SCENARIOS+=("$arg") ;;
+	*) die "unknown argument: $arg (expected --installed, systemd, busybox, dropbear, kerneltun, dropbeartun, luks, sealed, sealedbb or sealedpcr)" ;;
 	esac
 done
 if ((${#SCENARIOS[@]} == 0)); then
 	# shellcheck disable=SC2206 # a space separated override is the point
-	SCENARIOS=(${BOOT_SCENARIOS:-systemd busybox dropbear kerneltun dropbeartun luks})
+	SCENARIOS=(${BOOT_SCENARIOS:-systemd busybox dropbear kerneltun dropbeartun luks sealed sealedbb sealedpcr})
 fi
 
 has_scenario() {
@@ -191,11 +230,18 @@ uses_dropbear() {
 	return 1
 }
 is_dropbear_sc() { [[ ${SC_HOOKS[$1]} == *testdropbear* ]]; }
+is_sealed_sc() { [[ -v SC_SEAL[$1] ]]; }
+uses_tpm() {
+	local s
+	for s in "${SCENARIOS[@]}"; do is_sealed_sc "$s" && return 0; done
+	return 1
+}
 
 need_root
 need_cmd mkinitcpio qemu-system-x86_64 curl jq depmod ssh ssh-keygen
 uses_dropbear && need_cmd dropbearkey
 has_scenario luks && need_cmd cryptsetup
+uses_tpm && need_cmd swtpm systemd-creds
 need_pkg tailscale
 
 WORK=$(mktemp -d)
@@ -230,6 +276,7 @@ cleanup_all() {
 	local rc=$?
 	esc_cleanup
 	[[ -n $QEMU_PID ]] && kill "$QEMU_PID" 2>/dev/null
+	tpm_stop_all
 	[[ -n $CLIENT_PID ]] && kill "$CLIENT_PID" 2>/dev/null
 	[[ -n $HEADSCALE_PID ]] && kill "$HEADSCALE_PID" 2>/dev/null
 	if [[ -n ${ARTIFACT_DIR:-} ]]; then
@@ -239,6 +286,89 @@ cleanup_all() {
 	rm -rf "$WORK"
 	fixtures_cleanup
 	return $rc
+}
+
+# --- software TPMs ----------------------------------------------------------
+# One swtpm state directory per sealed scenario, which is that guest's TPM: its
+# seeds survive between the two ways it is run. tpm_start_host serves it to
+# systemd-creds on this host, for --seal; tpm_start_qemu hands it to QEMU,
+# and swtpm exits on its own when the guest goes away.
+tpm_dir() { printf '%s/tpm.%s' "$WORK" "$1"; }
+
+tpm_start_host() {
+	local d
+	d=$(tpm_dir "$1")
+	install -d "$d"
+	swtpm socket --tpm2 --tpmstate dir="$d" \
+		--server type=unixio,path="$d/sock" --ctrl type=unixio,path="$d/sock.ctrl" \
+		--flags startup-clear --pid file="$d/host.pid" --daemon ||
+		return 1
+	# swtpm's own transport in tpm2-tss finds the control socket by
+	# appending .ctrl, hence the naming above.
+	export SYSTEMD_TPM2_DEVICE="swtpm:path=$d/sock"
+}
+
+tpm_start_qemu() {
+	local d
+	d=$(tpm_dir "$1")
+	swtpm socket --tpm2 --tpmstate dir="$d" \
+		--ctrl type=unixio,path="$d/qemu.ctrl" --pid file="$d/qemu.pid" --daemon
+}
+
+tpm_stop() {
+	local pidfile=$1 pid
+	[[ -s $pidfile ]] || return 0
+	pid=$(cat "$pidfile")
+	kill "$pid" 2>/dev/null
+	for _ in $(seq 50); do
+		kill -0 "$pid" 2>/dev/null || break
+		sleep 0.1
+	done
+	rm -f "$pidfile"
+	unset SYSTEMD_TPM2_DEVICE
+}
+
+tpm_stop_all() {
+	local f
+	for f in "$WORK"/tpm.*/*.pid; do
+		[[ -e $f ]] && tpm_stop "$f"
+	done
+	return 0
+}
+
+# unseals_to <credential name> <plain file> — the sealed copy next to the
+# file opens, with the TPM in $SYSTEMD_TPM2_DEVICE, to exactly that file.
+unseals_to() {
+	systemd-creds decrypt --name="$1" "$2.enc" - 2>/dev/null | cmp -s - "$2"
+}
+
+# seal_scenario <scenario> — run --seal against the scenario's TPM and check
+# what it left behind, by unsealing every file again with that same TPM.
+seal_scenario() {
+	local sc=$1 pcrs=${SC_SEAL[$1]} f name
+	if ! tpm_start_host "$sc"; then
+		fail "$sc: a software TPM starts" 'swtpm did not start'
+		return 0
+	fi
+	if "$SETUP_HELPER" --seal="$pcrs" >"$WORK/seal.$sc.log" 2>&1; then
+		pass "$sc: --seal=$pcrs seals the setup"
+	else
+		fail "$sc: --seal=$pcrs seals the setup" "$(cat "$WORK/seal.$sc.log")"
+	fi
+	check "$sc: default.env now has SEAL=\"yes\"" \
+		grep -qx 'SEAL="yes"' "$TS_SETUPDIR/default.env"
+	check "$sc: default.env records the PCRs" \
+		grep -qx "SEAL_PCRS=\"$pcrs\"" "$TS_SETUPDIR/default.env"
+	for f in "$TS_SETUPDIR/tailscaled.state" "$TS_SETUPDIR"/ssh/ssh_host_*_key; do
+		[[ -e $f ]] || continue
+		name=${f##*/}
+		[[ $name == tailscaled.state ]] || name=tailscaled.$name
+		check "$sc: ${f#"$TS_SETUPDIR"/}.enc is mode 600" \
+			test "$(stat -c %a "$f.enc" 2>/dev/null)" = 600
+		check "$sc: ${f#"$TS_SETUPDIR"/}.enc unseals to the plain file" \
+			unseals_to "$name" "$f"
+	done
+	tpm_stop "$(tpm_dir "$sc")/host.pid"
 }
 
 fixtures_init
@@ -570,6 +700,8 @@ for sc in "${SCENARIOS[@]}"; do
 			grep -qx 'PORT="41641"' "$TS_SETUPDIR/default.env"
 	fi
 
+	is_sealed_sc "$sc" && seal_scenario "$sc"
+
 	# Keep this scenario's configuration; $TS_SETUPDIR is shared, so it is put
 	# back immediately before the image that needs it is built.
 	cp -a "$TS_SETUPDIR" "$WORK/state.$sc"
@@ -596,6 +728,9 @@ if [[ -z $restored ]]; then
 	install -dm700 "$TS_SETUPDIR/ssh"
 	printf 'stale\n' >"$TS_SETUPDIR/ssh/ssh_host_ed25519_key"
 fi
+# Plain, whichever state that was: a sealed one would make each re-run below
+# reseal, and this host has no TPM outside the sealed scenarios' own.
+sed -i 's/^SEAL=.*/SEAL=""/' "$TS_SETUPDIR/default.env" 2>/dev/null
 check 'host keys are in place before the re-run' test -d "$TS_SETUPDIR/ssh"
 # A re-run must keep the user's default.env tuning; the marker proves the file
 # survived rather than being rewritten with identical content.
@@ -636,6 +771,54 @@ check 'the user tuning survived alongside it' \
 check_fails '--tun never reached tailscale up' \
 	grep -q 'not defined' "$WORK/setup.tun.log"
 endgroup
+
+# --- resealing --------------------------------------------------------------
+# A sealed setup that registers again gets a new node key, and the sealed copy
+# of the old one must not outlive it: the helper reseals in the same run. Its
+# privileged half is driven directly with fresh key material, standing in for
+# what a registration would hand it -- the reseal is what is under test, not
+# headscale. And when the TPM is gone, the run has to say so and fail rather
+# than leave a sealed copy older than the key it should hold.
+if has_scenario sealed; then
+	group 'a sealed setup reseals what it installs'
+	rm -rf "$TS_SETUPDIR"
+	cp -a "$WORK/state.sealed" "$TS_SETUPDIR"
+	fresh="$WORK/fresh-setup"
+	install -dm700 "$fresh/ssh"
+	printf '{"fresh":"%s"}\n' "$RANDOM$RANDOM" >"$fresh/tailscaled.state"
+	for t in ed25519 ecdsa rsa; do
+		cp "$TS_SETUPDIR/ssh/ssh_host_${t}_key" "$fresh/ssh/"
+	done
+	openssl genpkey -quiet -algorithm ed25519 -out "$fresh/ssh/ssh_host_ed25519_key"
+	if tpm_start_host sealed; then
+		if "$SETUP_HELPER" --internal-install "$fresh" yes '' >"$WORK/reseal.log" 2>&1; then
+			pass 'the privileged install succeeds on a sealed setup'
+		else
+			fail 'the privileged install succeeds on a sealed setup' "$(cat "$WORK/reseal.log")"
+		fi
+		check 'the plain node key is the new one' \
+			cmp -s "$fresh/tailscaled.state" "$TS_SETUPDIR/tailscaled.state"
+		check 'the sealed node key is the new one' \
+			unseals_to tailscaled.state "$TS_SETUPDIR/tailscaled.state"
+		check 'the sealed host key is the new one' \
+			unseals_to tailscaled.ssh_host_ed25519_key "$TS_SETUPDIR/ssh/ssh_host_ed25519_key"
+		check 'resealing kept the PCRs from default.env' \
+			grep -qx 'SEAL_PCRS=""' "$TS_SETUPDIR/default.env"
+		tpm_stop "$(tpm_dir sealed)/host.pid"
+	else
+		fail 'a software TPM starts for the reseal' 'swtpm did not start'
+	fi
+	printf '{"fresh":"%s"}\n' "$RANDOM$RANDOM" >"$fresh/tailscaled.state"
+	if SYSTEMD_TPM2_DEVICE="swtpm:path=$WORK/no-such-tpm" \
+		"$SETUP_HELPER" --internal-install "$fresh" yes '' >"$WORK/reseal-notpm.log" 2>&1; then
+		fail 'without a TPM the install fails' 'it reported success'
+	else
+		pass 'without a TPM the install fails'
+	fi
+	check 'and says how to recover' \
+		grep -q "could not be sealed.*--seal" "$WORK/reseal-notpm.log"
+	endgroup
+fi
 
 # --- escalation ------------------------------------------------------------
 # Everything above runs the helper as root, where xsu_pick returns nothing and
@@ -818,8 +1001,14 @@ run_scenario() {
 	local img="$WORK/initrd.$sc.img" conf="$WORK/mkinitcpio.$sc.conf"
 	local console="$WORK/console.$sc.log" text="$WORK/console.$sc.txt"
 	local root=${SC_ROOTDEV[$sc]:-/dev/disk/by-uuid/${SC_ROOT[$sc]}}
-	local disk=()
+	local disk=() tpm=()
 	[[ $sc == luks ]] && disk=(-drive "file=$LUKS_IMG,format=raw,if=virtio")
+	if is_sealed_sc "$sc"; then
+		# shellcheck disable=SC2054 # the commas are QEMU's option syntax
+		tpm=(-chardev "socket,id=chrtpm,path=$(tpm_dir "$sc")/qemu.ctrl"
+			-tpmdev emulator,id=tpm0,chardev=chrtpm
+			-device tpm-tis,tpmdev=tpm0)
+	fi
 
 	group "build the $sc boot image"
 	rm -rf "$TS_SETUPDIR"
@@ -846,6 +1035,7 @@ run_scenario() {
 		endgroup
 		return 1
 	fi
+	is_sealed_sc "$sc" && assert_image_sealed "$sc" "$img"
 	endgroup
 
 	group "boot $sc under QEMU"
@@ -866,6 +1056,12 @@ run_scenario() {
 		pass "$sc: the node is offline before boot"
 	fi
 
+	if is_sealed_sc "$sc" && ! tpm_start_qemu "$sc"; then
+		fail "$sc: the guest's software TPM starts" 'swtpm did not start'
+		endgroup
+		return 1
+	fi
+
 	info "booting $sc with accel=$ACCEL"
 
 	# No usable root device is provided on purpose. The guest reaches the point
@@ -882,9 +1078,19 @@ run_scenario() {
 		-netdev user,id=n0 \
 		-device virtio-net-pci,netdev=n0 \
 		"${disk[@]}" \
+		"${tpm[@]}" \
 		-serial "file:$console" \
 		>"$WORK/qemu.$sc.log" 2>&1 &
 	QEMU_PID=$!
+
+	if [[ -n ${SC_OFFLINE[$sc]:-} ]]; then
+		assert_stays_offline "$sc" "$node" "$console" "$text"
+		kill "$QEMU_PID" 2>/dev/null
+		wait "$QEMU_PID" 2>/dev/null
+		QEMU_PID=''
+		endgroup
+		return 0
+	fi
 
 	local started=$SECONDS deadline=$((SECONDS + BOOT_TIMEOUT)) online=0
 	while ((SECONDS < deadline)); do
@@ -934,6 +1140,62 @@ run_scenario() {
 	wait "$QEMU_PID" 2>/dev/null
 	QEMU_PID=''
 	endgroup
+}
+
+# The real keys this time, sealed by the real helper: the image built from
+# them has to carry the sealed copies and not one plain byte. Every regular
+# file in it is compared against the plain node key and host keys.
+assert_image_sealed() {
+	local sc=$1 img=$2 root="$WORK/root.$1" list f plain leaked=''
+	list=$(lsinitcpio -l "$img")
+	if grep -qx 'etc/credstore.encrypted/tailscaled.state' <<<"$list"; then
+		pass "$sc: the image carries the sealed node key"
+	else
+		fail "$sc: the image carries the sealed node key" "$(grep -E 'tailscale|credstore' <<<"$list")"
+	fi
+	install -d "$root"
+	(cd "$root" && lsinitcpio -x "$img" >/dev/null)
+	while IFS= read -r -d '' f; do
+		for plain in "$TS_SETUPDIR/tailscaled.state" "$TS_SETUPDIR"/ssh/ssh_host_*_key; do
+			[[ -e $plain ]] || continue
+			cmp -s "$f" "$plain" && leaked+="${f#"$root"/} is ${plain##*/}"$'\n'
+		done
+	done < <(find "$root" -type f -print0)
+	if [[ -z $leaked ]]; then
+		pass "$sc: no file in the image is a plain key"
+	else
+		fail "$sc: no file in the image is a plain key" "$leaked"
+	fi
+	check_fails "$sc: no private key in PEM form anywhere in the image" \
+		grep -rqF -- '-----BEGIN PRIVATE KEY-----' "$root"
+	rm -rf "$root"
+}
+
+# sealedpcr: the keys were sealed against a PCR value the boot has since
+# changed, so unsealing has to be refused -- visibly, on the console -- and
+# the node must never reach the tailnet. Given the time a good boot takes to
+# come online, and some, to prove a negative.
+assert_stays_offline() {
+	local sc=$1 node=$2 console=$3 text=$4 deadline=$((SECONDS + BOOT_TIMEOUT)) refused=0
+	while ((SECONDS < deadline)); do
+		sed -r 's/\x1B\[[0-9;?]*[a-zA-Z]//g; s/\x1B\][^\x07]*(\x07|\x1B\\)//g' \
+			"$console" >"$text" 2>/dev/null
+		if grep -qE "${SC_CONSOLE[$sc]}" "$text"; then
+			refused=1
+			break
+		fi
+		kill -0 "$QEMU_PID" 2>/dev/null || break
+		sleep 5
+	done
+	if ((refused)); then
+		pass "$sc: the guest refused to unseal with the PCRs changed"
+	else
+		fail "$sc: the guest refused to unseal with the PCRs changed" \
+			"$(printf 'last 40 lines of console:\n%s' "$(tail -40 "$text" 2>/dev/null)")"
+	fi
+	sleep 60
+	check_fails "$sc: the node stays offline" node_online "$node"
+	check_fails "$sc: tailscaled never logged in" grep -q 'Switching ipn state Starting -> Running' "$text"
 }
 
 # The systemd scenario boots without rootflags=x-systemd.device-timeout=0, so
