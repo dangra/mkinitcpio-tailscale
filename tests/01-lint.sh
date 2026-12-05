@@ -103,31 +103,37 @@ scan_is() {
 }
 
 # The defaults the helper fills in when told nothing.
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' --
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' --
 # Tailscale SSH: off by request, and the flag never reaches tailscale up twice.
-scan_is 'hostname=testbox-initrd ssh=no tun= check=no argv=--hostname=testbox-initrd --netfilter-mode=off' -- --no-ssh
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --netfilter-mode=off --ssh' -- --ssh
+scan_is 'hostname=testbox-initrd ssh=no tun= check=no seal=no argv=--hostname=testbox-initrd --netfilter-mode=off' -- --no-ssh
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --netfilter-mode=off --ssh' -- --ssh
 # The spellings Go's flag parser accepts, which the scan has to read the same way.
-scan_is 'hostname=testbox-initrd ssh=no tun= check=no argv=--hostname=testbox-initrd --netfilter-mode=off -ssh=false' -- -ssh=false
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --netfilter-mode=off --ssh=true' -- --ssh=true
+scan_is 'hostname=testbox-initrd ssh=no tun= check=no seal=no argv=--hostname=testbox-initrd --netfilter-mode=off -ssh=false' -- -ssh=false
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --netfilter-mode=off --ssh=true' -- --ssh=true
 # Hostname in both forms, and the value the rest of the script will use.
-scan_is 'hostname=other-initrd ssh=yes tun= check=no argv=--ssh --netfilter-mode=off --hostname=other-initrd' -- --hostname=other-initrd
-scan_is 'hostname=other-initrd ssh=yes tun= check=no argv=--ssh --netfilter-mode=off --hostname other-initrd' -- --hostname other-initrd
+scan_is 'hostname=other-initrd ssh=yes tun= check=no seal=no argv=--ssh --netfilter-mode=off --hostname=other-initrd' -- --hostname=other-initrd
+scan_is 'hostname=other-initrd ssh=yes tun= check=no seal=no argv=--ssh --netfilter-mode=off --hostname other-initrd' -- --hostname other-initrd
 # The kernel TUN opt-in, defaulted and named.
-scan_is 'hostname=testbox-initrd ssh=yes tun=tailscale0 check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun
-scan_is 'hostname=testbox-initrd ssh=yes tun=ts9 check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun=ts9
-scan_is 'hostname=testbox-initrd ssh=yes tun=userspace-networking check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun=userspace-networking
+scan_is 'hostname=testbox-initrd ssh=yes tun=tailscale0 check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun
+scan_is 'hostname=testbox-initrd ssh=yes tun=ts9 check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun=ts9
+scan_is 'hostname=testbox-initrd ssh=yes tun=userspace-networking check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --tun=userspace-networking
 # --check is deferred to the end of the scan, so a later --hostname reaches it.
-scan_is 'hostname=zzz-initrd ssh=yes tun= check=yes argv=--ssh --netfilter-mode=off --hostname=zzz-initrd' -- --check --hostname=zzz-initrd
+scan_is 'hostname=zzz-initrd ssh=yes tun= check=yes seal=no argv=--ssh --netfilter-mode=off --hostname=zzz-initrd' -- --check --hostname=zzz-initrd
+# --seal takes an optional PCR list, and an empty one (the TPM alone) is a
+# choice of its own rather than "not given".
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=default argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --seal
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=pcrs:0+7 argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --seal=0+7
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=pcrs: argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- --seal=
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=pcrs:secure-boot-policy argv=--hostname=testbox-initrd --ssh --netfilter-mode=off' -- -seal=secure-boot-policy
 # An explicit netfilter mode wins over the injected default, and unknown flags
 # pass through untouched.
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=on' -- --netfilter-mode=on
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --advertise-tags=tag:initrd' -- --advertise-tags=tag:initrd
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=on' -- --netfilter-mode=on
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --advertise-tags=tag:initrd' -- --advertise-tags=tag:initrd
 
 # A bare word that happens to spell one of this script's flags must survive
 # as the value of a pass-through flag, not be eaten as ours.
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --exit-node tun' -- --exit-node tun
-scan_is 'hostname=testbox-initrd ssh=yes tun= check=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --advertise-tags check' -- --advertise-tags check
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --exit-node tun' -- --exit-node tun
+scan_is 'hostname=testbox-initrd ssh=yes tun= check=no seal=no argv=--hostname=testbox-initrd --ssh --netfilter-mode=off --advertise-tags check' -- --advertise-tags check
 
 # Rejections, each of which would otherwise surface much later.
 check_fails 'scan: --hostname without a value is refused' \
@@ -141,6 +147,11 @@ check_fails 'scan: --tun= with shell syntax is refused' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args '--tun=x$(id)'
 check_fails 'scan: --tun= longer than IFNAMSIZ is refused' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args --tun=tailscale0123456
+# shellcheck disable=SC2016 # literal on purpose: it must reach the scan unexpanded
+check_fails 'scan: --seal= with shell syntax is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args '--seal=7$(id)'
+check_fails 'scan: --seal= with a sed delimiter is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args '--seal=0|7'
 check_fails 'scan: --internal-install is refused unprivileged' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-install /tmp yes ''
 endgroup

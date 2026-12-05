@@ -174,6 +174,40 @@ stub_in_image() {
 	chmod 755 "$ROOT/$1"
 }
 
+# What a sealed build promises: the node key and every host key arrive as
+# their sealed copies, byte for byte and root-only, and not one byte of the
+# plain files is anywhere in the image -- searched for by content, not by
+# path, so a copy under any name fails too.
+assert_sealed() {
+	local label=$1 f rel name
+	img_lacks "$ROOT" var/lib/tailscale/tailscaled.state
+	img_lacks "$ROOT" var/lib/tailscale/ssh
+	for f in "$FIXTURE_SRC/tailscaled.state.enc" "$FIXTURE_SRC"/ssh/ssh_host_*_key.enc; do
+		[[ -e $f ]] || continue
+		rel=${f#"$FIXTURE_SRC"/}
+		name=${rel##*/}
+		name=${name%.enc}
+		[[ $name == tailscaled.state ]] || name=tailscaled.$name
+		img_same "$ROOT" "etc/credstore.encrypted/$name" "$f"
+		check "$label: sealed $name is mode 600 in the image" \
+			test "$(stat -c %a "$ROOT/etc/credstore.encrypted/$name" 2>/dev/null)" = 600
+	done
+	check_fails "$label: the plain node key is nowhere in the image" \
+		grep -rqF -- "$(cat "$FIXTURE_SRC/tailscaled.state")" "$ROOT"
+	if [[ -d $FIXTURE_SRC/ssh ]]; then
+		check_fails "$label: no private key is anywhere in the image" \
+			grep -rqF -- '-----BEGIN PRIVATE KEY-----' "$ROOT"
+	fi
+	# The TPM driver has to be there to unseal with: as a module, or built
+	# into the kernel, as Arch's own tpm_tis and tpm_crb are.
+	if grep -qE '/drivers/char/tpm/tpm_(tis|crb)\.ko' "/usr/lib/modules/$KVER/modules.builtin"; then
+		pass "$label: the TPM driver is built into this kernel"
+	else
+		img_has_glob "$ROOT" "usr/lib/modules/$KVER/kernel/drivers/char/tpm/*" \
+			"$label: TPM driver modules in the image"
+	fi
+}
+
 # Shared expectations for every successful build. The optional second
 # argument holds space-separated opt-ins the build enabled: 'tun' for a
 # TUN="..." build, which must carry the module, 'cli' for a CLI="yes" build,
@@ -220,11 +254,16 @@ assert_common() {
 	# The configuration copied off the host must arrive intact at the paths the
 	# runtime hook and tailscaled read.
 	img_same "$ROOT" etc/default/tailscaled "$FIXTURE_SRC/default.env"
-	img_same "$ROOT" var/lib/tailscale/tailscaled.state "$FIXTURE_SRC/tailscaled.state"
-	# The node key, in an image whose Tailscale SSH may admit unprivileged
-	# logins. Nothing but root has any business reading it.
-	check "$label: the node key is mode 600 in the image" \
-		test "$(stat -c %a "$ROOT/var/lib/tailscale/tailscaled.state" 2>/dev/null)" = 600
+	if [[ $opts == *' sealed '* ]]; then
+		assert_sealed "$label"
+	else
+		img_same "$ROOT" var/lib/tailscale/tailscaled.state "$FIXTURE_SRC/tailscaled.state"
+		# The node key, in an image whose Tailscale SSH may admit unprivileged
+		# logins. Nothing but root has any business reading it.
+		check "$label: the node key is mode 600 in the image" \
+			test "$(stat -c %a "$ROOT/var/lib/tailscale/tailscaled.state" 2>/dev/null)" = 600
+		img_lacks "$ROOT" etc/credstore.encrypted
+	fi
 
 	# Both the runtime hook and Arch's tailscaled.service invoke
 	# /usr/sbin/tailscaled. mkinitcpio creates usr/sbin as a *relative* symlink
@@ -498,6 +537,79 @@ else
 fi
 endgroup
 
+# --- variants S: keys sealed to the TPM -------------------------------------
+# SEAL= in default.env switches the hook to the sealed copies: the image must
+# carry those and nothing of the plain files, on both branches, and a systemd
+# image must hand them to tailscaled through LoadCredentialEncrypted=.
+group 'variant S1: sealed keys on a systemd initramfs'
+fixtures_write --ssh
+fixtures_seal
+if build_image 'base systemd tailscale'; then
+	pass 'S1: mkinitcpio builds'
+	snapshot
+	assert_common S1 sealed
+	SEAL_DROPIN=etc/systemd/system/tailscaled.service.d/mkinitcpio-tailscale-seal.conf
+	img_grep "$ROOT" "$SEAL_DROPIN" '^Wants=dev-tpmrm0\.device$'
+	img_grep "$ROOT" "$SEAL_DROPIN" '^After=dev-tpmrm0\.device$'
+	img_grep "$ROOT" "$SEAL_DROPIN" \
+		'^LoadCredentialEncrypted=tailscaled\.state:/etc/credstore\.encrypted/tailscaled\.state$'
+	for t in ed25519 ecdsa rsa; do
+		img_grep "$ROOT" "$SEAL_DROPIN" \
+			"^LoadCredentialEncrypted=tailscaled\.ssh_host_${t}_key:/etc/credstore\.encrypted/tailscaled\.ssh_host_${t}_key$"
+		img_grep "$ROOT" usr/lib/mkinitcpio-tailscale/unseal.conf \
+			"^f\^ /var/lib/tailscale/ssh/ssh_host_${t}_key 0600 root root - tailscaled\.ssh_host_${t}_key$"
+	done
+	img_grep "$ROOT" "$SEAL_DROPIN" \
+		'^ExecStartPre=/usr/bin/systemd-tmpfiles --create /usr/lib/mkinitcpio-tailscale/unseal\.conf$'
+	img_grep "$ROOT" usr/lib/mkinitcpio-tailscale/unseal.conf \
+		'^f\^ /var/lib/tailscale/tailscaled\.state 0600 root root - tailscaled\.state$'
+	check 'S1: systemd-tmpfiles is in the image' in_list usr/bin/systemd-tmpfiles
+	# The unsealing itself is systemd's job here, so the CLI stays out.
+	check_fails 'S1: no systemd-creds in a systemd image' in_list usr/bin/systemd-creds
+	# The unit's own drop-in is untouched by sealing.
+	img_grep "$ROOT" etc/systemd/system/tailscaled.service.d/mkinitcpio-tailscale.conf \
+		'^ExecStart=/usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled\.state '
+else
+	fail 'S1: mkinitcpio builds' "$(tail -30 "$LOG")"
+fi
+endgroup
+
+group 'variant S2: sealed keys on a busybox initramfs'
+fixtures_write --ssh
+fixtures_seal
+if build_image 'base udev tailscale'; then
+	pass 'S2: mkinitcpio builds'
+	snapshot
+	assert_common S2 sealed
+	img_lacks "$ROOT" etc/systemd/system/tailscaled.service.d/mkinitcpio-tailscale-seal.conf
+	check 'S2: systemd-creds is in the image' in_list usr/bin/systemd-creds
+	# dlopen()ed by systemd-creds, so add_binary never saw them.
+	check 'S2: libtss2-esys is in the image' in_list usr/lib/libtss2-esys.so.0
+	check 'S2: libtss2-tcti-device is in the image' in_list usr/lib/libtss2-tcti-device.so.0
+	img_grep "$ROOT" hooks/tailscale '^_tailscale_unseal\(\)'
+else
+	fail 'S2: mkinitcpio builds' "$(tail -30 "$LOG")"
+fi
+endgroup
+
+# Without SEAL=, sealed copies left in place are not this image's business:
+# it is built exactly as before, and none of them leak in under ssh/.
+group 'variant S3: sealed copies present but SEAL= unset'
+fixtures_write --ssh
+fixtures_seal
+sed -i 's/^SEAL=.*/SEAL=""/' "$FIXTURE_SRC/default.env" "$TS_SETUPDIR/default.env"
+if build_image 'base systemd tailscale'; then
+	pass 'S3: mkinitcpio builds'
+	snapshot
+	assert_common S3
+	img_has "$ROOT" var/lib/tailscale/ssh/ssh_host_ed25519_key
+	img_lacks "$ROOT" var/lib/tailscale/ssh/ssh_host_ed25519_key.enc
+	img_lacks "$ROOT" etc/systemd/system/tailscaled.service.d/mkinitcpio-tailscale-seal.conf
+else
+	fail 'S3: mkinitcpio builds' "$(tail -30 "$LOG")"
+fi
+endgroup
+
 # --- variants E-G: the guard clauses --------------------------------------
 #
 # mkinitcpio's run_build_hook deliberately discards build()'s return value
@@ -540,6 +652,22 @@ assert_guard 'E: empty tailscaled.state' 'setup-initcpio-tailscale'
 fixtures_write
 rm -f "$TS_SETUPDIR/default.env"
 assert_guard 'F: missing default.env' 'default\.env'
+
+# Sealed mode never falls back to the plain files: without a sealed node key
+# there is nothing to build, and a plain file newer than its sealed copy means
+# the sealed one belongs to a node that was since registered again.
+fixtures_write --ssh
+fixtures_seal
+rm -f "$TS_SETUPDIR/tailscaled.state.enc"
+assert_guard 'E2: SEAL= without a sealed node key' 'setup-initcpio-tailscale --seal'
+fixtures_write --ssh
+fixtures_seal
+touch -d '+1 minute' "$TS_SETUPDIR/tailscaled.state"
+assert_guard 'E3: a node key changed after sealing' 'changed after it was sealed'
+fixtures_write --ssh
+fixtures_seal
+rm -f "$TS_SETUPDIR/ssh/ssh_host_rsa_key.enc"
+assert_guard 'E4: a host key that was never sealed' 'ssh_host_rsa_key has no sealed copy'
 
 # A PORT tailscaled would refuse stops the build, not the boot.
 fixtures_write
