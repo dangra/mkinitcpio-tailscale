@@ -374,8 +374,10 @@ run_check() {
   load_presets_lib
 
   # The configuration the install hook will copy into the image.
-  if [[ -s "${TS_STATEDIR}/tailscaled.state" || -s "${TS_STATEDIR}/tailscaled.state.enc" ]]; then
+  if [[ -s "${TS_STATEDIR}/tailscaled.state" ]]; then
     chk_ok "node key present at ${TS_STATEDIR}/tailscaled.state"
+  elif [[ -s "${TS_STATEDIR}/tailscaled.state.enc" ]]; then
+    chk_ok "node key present, as its sealed copy only, at ${TS_STATEDIR}/tailscaled.state.enc"
   else
     chk_fail "no node key at ${TS_STATEDIR}/tailscaled.state; run ${CMD0} to register one"
   fi
@@ -408,6 +410,28 @@ run_check() {
         chk_fail "${plain} changed after it was sealed, or never was; run ${CMD0} --seal"
       fi
     done
+    # Present and current says nothing about whether they still open. The
+    # boot unseals with the TPM in whatever state it finds it, and a firmware
+    # or Secure Boot change since sealing only shows there, as a node that
+    # never comes up. Opening each copy here finds that out while the machine
+    # can still be reached. It speaks for the PCRs as they are now: an update
+    # that takes effect on the next boot is not visible yet.
+    local sealed cred shut=0 opened=0
+    for sealed in "${TS_STATEDIR}/tailscaled.state.enc" "${TS_STATEDIR}"/ssh/ssh_host_*_key.enc; do
+      [[ -s $sealed ]] || continue
+      cred=${sealed##*/}
+      cred=${cred%.enc}
+      [[ $cred == tailscaled.state ]] || cred=tailscaled.${cred}
+      if systemd-creds decrypt --name="$cred" "$sealed" - >/dev/null 2>&1; then
+        opened=$((opened + 1))
+      else
+        shut=$((shut + 1))
+        chk_fail "${sealed} does not unseal with this machine's TPM as it is now (PCRs changed since sealing, or the TPM was cleared): the next boot would come up without Tailscale; run ${CMD0} --seal, then 'mkinitcpio -P'"
+      fi
+    done
+    if ((opened > 0 && shut == 0)); then
+      chk_ok "the sealed copies unseal with the TPM in its current state"
+    fi
   fi
 
   # Placement in HOOKS=. Wrong order fails silently at boot, so it is the one
