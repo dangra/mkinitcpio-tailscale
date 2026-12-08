@@ -202,6 +202,7 @@ env_seal_pcrs() (
 # Secure Boot change moves the PCRs.
 seal_state() {
   local pcrs=$1 f name
+  local -a plain=()
   command -v systemd-creds >/dev/null || {
     error "systemd-creds is not installed; it is part of systemd"
     return 1
@@ -210,22 +211,33 @@ seal_state() {
     error "no node key at ${TS_STATEDIR}/tailscaled.state to seal; run ${CMD0} to register one"
     return 1
   }
-  # Sealed copies of keys that no longer exist would be carried on into the
-  # image; every one is about to be made again from what is there now.
-  rm -f "${TS_STATEDIR}"/ssh/*.enc
   for f in "${TS_STATEDIR}/tailscaled.state" "${TS_STATEDIR}"/ssh/ssh_host_*_key; do
-    [[ -s $f ]] || continue
+    [[ -s $f ]] && plain+=("$f")
+  done
+  # All of them are sealed aside before any is moved into place: a TPM that
+  # refuses half way must leave the previous sealed copies exactly as they
+  # were, since those are what the next image build still has to work from.
+  for f in "${plain[@]}"; do
     name=${f##*/}
     [[ $name == tailscaled.state ]] || name=tailscaled.${name}
-    # Written aside and moved into place, so a TPM that refuses leaves the
-    # previous sealed copy as it was rather than a truncated one.
+    rm -f "${f}.enc.new"
     if ! (umask 077 && systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs="$pcrs" \
       --name="$name" "$f" "${f}.enc.new"); then
-      rm -f "${f}.enc.new"
-      error "systemd-creds could not seal ${f} to the TPM"
+      for name in "${plain[@]}"; do
+        rm -f "${name}.enc.new"
+      done
+      error "systemd-creds could not seal ${f} to the TPM; the sealed copies from before are untouched"
       return 1
     fi
+  done
+  for f in "${plain[@]}"; do
     mv -f "${f}.enc.new" "${f}.enc"
+  done
+  # Only now, with every key sealed: a sealed copy whose key is gone would
+  # otherwise be carried on into the image.
+  for f in "${TS_STATEDIR}"/ssh/*.enc; do
+    [[ -e $f ]] || continue
+    [[ -s ${f%.enc} ]] || rm -f "$f"
   done
 }
 
