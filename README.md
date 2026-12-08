@@ -343,11 +343,24 @@ than the key it stands for. At boot they are unsealed into the initramfs'
 own memory, where `tailscaled` uses them as before: through
 `LoadCredentialEncrypted=` on a systemd image, through `systemd-creds` from
 the runtime hook on a busybox one. `--check` fails for any image that still
-carries a key in plain text, such as one built before sealing.
+carries a key in plain text, such as one built before sealing, and for a
+sealed copy this machine's TPM no longer opens.
 
 The plain files stay in `/etc/initcpio/tailscale`, on your encrypted root and
 never in an image. They are what a reseal starts from, and registering again
 with `setup-initcpio-tailscale` reseals on its own.
+
+**A key that was already in an image.** Sealing protects the copies made from
+now on. It does not recall a key that has sat in plain text on the boot
+partition: an older image, an initramfs left behind by a removed kernel or a
+backup of that partition still holds it, and the key in it stays valid. So
+when you seal a node that has been in use, replace its identity as well:
+
+1. Remove the initrd node from your tailnet, which is what revokes the old
+   key.
+2. Run `sudo setup-initcpio-tailscale` to register a new one. It reseals on
+   its own.
+3. Run `sudo mkinitcpio -P`, then delete any image it does not rebuild.
 
 **PCRs.** The keys are bound to PCR 7 by default, the Secure Boot state, so
 the TPM opens them only while the firmware reports the same Secure Boot
@@ -355,21 +368,36 @@ configuration as when they were sealed. Pick other PCRs with `--seal=0+7`
 (the list goes straight to `systemd-creds --tpm2-pcrs=`), or bind to the
 TPM alone with `--seal=`. Whatever you bind to, plan for it to change:
 
-- A firmware update changes PCR 0, and a change to the Secure Boot keys or
-  to Secure Boot itself changes PCR 7.
-- After such a change the initrd node cannot unseal its key and does not
+- A firmware update changes PCR 0.
+- PCR 7 changes with the Secure Boot keys, with Secure Boot being turned on
+  or off, and with an update to the revocation list (dbx), which `fwupd` or
+  another operating system on the machine may install without asking. With
+  shim in the boot chain, a shim update that raises its SBAT level changes
+  it too.
+- Clearing the TPM discards the key everything was sealed with, whatever
+  the PCRs hold.
+- After any of these the initrd node cannot unseal its key and does not
   come up, so remote unlocking is gone until you reseal. The rest of the
   boot is unaffected.
 - So reseal right after the change, from the booted system, with
-  `sudo setup-initcpio-tailscale --seal && sudo mkinitcpio -P`, before the
-  next reboot that has to be remote. A firmware update that only takes
-  effect on the next boot has to be resealed after that boot, at the
-  console.
+  `sudo setup-initcpio-tailscale --seal && sudo mkinitcpio -P`.
+- Run `setup-initcpio-tailscale --check` before a reboot that has to be
+  remote: it tries to open the sealed copies and fails when the TPM
+  refuses. It sees the PCRs as they are now, so a firmware update that only
+  takes effect on the next boot shows up after that boot, and has to be
+  resealed then, at the console.
 
-A sealed key proves nothing about the image it is in: anyone who can boot
-the machine into something else with the same PCR values can unseal it. PCR
-7 holds against booting a different, unsigned system when Secure Boot is
-enforced with your own keys; it holds against far less without Secure Boot.
+**What sealing protects against.** Someone who can read the boot partition
+without booting the machine gets nothing usable: a disk pulled from it, a
+backup, an image left on a shared ESP. Someone who can write to that
+partition is a different matter, and there it depends on what verifies the
+initramfs. PCR 7 records which Secure Boot keys and policy were in force,
+not which image booted. A separate initramfs file is verified by nothing,
+so a modified one boots to the same PCR 7 and the TPM opens the keys for
+it. A signed unified kernel image closes that gap, since Secure Boot then
+verifies the initramfs inside it, though any other image signed by a key
+your firmware trusts still boots to the same PCR 7. Without Secure Boot,
+PCR 7 holds against very little.
 
 **Requirements.** `systemd-creds` (part of systemd) and `tpm2-tss` on the
 machine that seals and builds. To go back to plain copies, set `SEAL=""` in
