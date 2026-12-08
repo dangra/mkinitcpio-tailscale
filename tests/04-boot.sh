@@ -772,6 +772,33 @@ check_fails '--tun never reached tailscale up' \
 	grep -q 'not defined' "$WORK/setup.tun.log"
 endgroup
 
+# --- sealing a setup that predates sealing -----------------------------------
+# A default.env written before sealing existed has no SEAL_PCRS line, and that
+# is the file most people run their first --seal against. A bare --seal there
+# has to bind to PCR 7, the documented default, and record it.
+if has_scenario sealed; then
+	group 'a bare --seal on an older default.env binds to PCR 7'
+	rm -rf "$TS_SETUPDIR"
+	cp -a "$WORK/state.sealed" "$TS_SETUPDIR"
+	sed -i '/^SEAL=/d; /^SEAL_PCRS=/d' "$TS_SETUPDIR/default.env"
+	rm -f "$TS_SETUPDIR/tailscaled.state.enc" "$TS_SETUPDIR"/ssh/*.enc
+	if tpm_start_host sealed; then
+		if "$SETUP_HELPER" --seal >"$WORK/seal.bare.log" 2>&1; then
+			pass 'a bare --seal seals the older setup'
+		else
+			fail 'a bare --seal seals the older setup' "$(cat "$WORK/seal.bare.log")"
+		fi
+		check 'and says which PCRs it bound to' 			grep -q 'sealed to the TPM and PCRs 7' "$WORK/seal.bare.log"
+		check 'default.env records PCR 7' 			grep -qx 'SEAL_PCRS="7"' "$TS_SETUPDIR/default.env"
+		check 'default.env has SEAL="yes"' 			grep -qx 'SEAL="yes"' "$TS_SETUPDIR/default.env"
+		check 'the sealed node key opens with the TPM it was sealed to' 			unseals_to tailscaled.state "$TS_SETUPDIR/tailscaled.state"
+		tpm_stop "$(tpm_dir sealed)/host.pid"
+	else
+		fail 'a software TPM starts for the bare --seal' 'swtpm did not start'
+	fi
+	endgroup
+fi
+
 # --- resealing --------------------------------------------------------------
 # A sealed setup that registers again gets a new node key, and the sealed copy
 # of the old one must not outlive it: the helper reseals in the same run. Its

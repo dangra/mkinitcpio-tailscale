@@ -171,12 +171,23 @@ EOF
   # shellcheck source=/dev/null
   seal=$(. "${TS_STATEDIR}/default.env" 2>/dev/null; printf '%s' "${SEAL:-}")
   if [[ -n $seal ]]; then
-    # shellcheck source=/dev/null
-    pcrs=$(. "${TS_STATEDIR}/default.env" 2>/dev/null; printf '%s' "${SEAL_PCRS-7}")
+    pcrs=$(env_seal_pcrs)
     seal_state "$pcrs" ||
       die "the new node key is installed but could not be sealed; fix the TPM problem above and run '${CMD0} --seal'"
   fi
 }
+
+# The PCR list a setup is sealed to: SEAL_PCRS from default.env, or 7 where
+# the file has no such line, as one written before sealing existed does not.
+# An empty value is a choice of its own, the TPM alone, and is kept. Unset
+# first: the argument scan keeps a variable of the same name, and the subshell
+# would otherwise hand back that one, empty, in place of the default.
+env_seal_pcrs() (
+  unset SEAL_PCRS
+  # shellcheck source=/dev/null
+  . "${TS_STATEDIR}/default.env" 2>/dev/null || true
+  printf '%s' "${SEAL_PCRS-7}"
+)
 
 # seal_state <pcrs>
 #
@@ -249,8 +260,7 @@ run_seal() {
   [[ -s ${TS_STATEDIR}/default.env ]] ||
     die "no ${TS_STATEDIR}/default.env; run ${CMD0} to set up the node first"
   if [[ $SEAL_PCRS_GIVEN == no ]]; then
-    # shellcheck source=/dev/null
-    SEAL_PCRS=$(. "${TS_STATEDIR}/default.env" 2>/dev/null; printf '%s' "${SEAL_PCRS-7}")
+    SEAL_PCRS=$(env_seal_pcrs)
   fi
   seal_state "$SEAL_PCRS" || die "nothing was changed in ${TS_STATEDIR}/default.env"
   set_env SEAL yes
