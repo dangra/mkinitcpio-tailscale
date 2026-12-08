@@ -152,6 +152,16 @@ check_fails 'scan: --seal= with shell syntax is refused' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args '--seal=7$(id)'
 check_fails 'scan: --seal= with a sed delimiter is refused' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args '--seal=0|7'
+# --seal registers nothing, so what a registration would take is refused with
+# it, as is --check, in either order.
+check_fails 'scan: --seal with a registration flag is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args --seal --hostname=other-initrd
+check_fails 'scan: --seal with --no-ssh is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args --no-ssh --seal
+check_fails 'scan: --seal with --tun is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args --seal=0+7 --tun
+check_fails 'scan: --seal with --check is refused' \
+	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-print-args --check --seal
 check_fails 'scan: --internal-install is refused unprivileged' \
 	env HOSTNAME=testbox "$REPO_ROOT/setup-initcpio-tailscale" --internal-install /tmp yes ''
 endgroup

@@ -744,6 +744,14 @@ for arg in "$@"; do
 done
 [[ $WANT_HOSTNAME == no ]] || die "--hostname needs a value"
 
+# --seal works on the setup that is there and registers nothing, so anything
+# given with it would be dropped without a word: a --hostname that renames no
+# node, a --check that never runs sealing. Refused instead.
+if [[ $DO_SEAL == yes ]]; then
+  [[ $DO_CHECK == no && $FOUND_SSH_IN_ARGS == no && -z $TS_TUN && ${#TS_ARGS[@]} -eq 0 ]] ||
+    die "--seal seals an existing setup and takes no other options; run it on its own"
+fi
+
 # Defaults are prepended, so an argument the user did pass always has the last
 # word with the flag parser on the other end.
 #
