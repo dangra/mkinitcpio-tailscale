@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Test-only mkinitcpio hook: builds the image that seals a scenario's keys from
+# inside its guest, for tests/04-boot.sh.
+#
+# A PCR list can only be sealed against where the PCRs hold what they will hold
+# at boot, and for a QEMU guest that is inside the guest: its firmware measures
+# into the software TPM as it starts, so nothing sealed from the host matches.
+# This image is that guest's first boot. It carries the plain keys, which the
+# runtime hook seals with the guest's own TPM and prints on the console; the
+# test then builds the real, sealed image from what it printed and boots that
+# on the same TPM.
+#
+# TESTSEAL_DIR holds the keys, each named as the credential it becomes;
+# TESTSEAL_PCRS is the list to seal them to.
+#
+# It is scaffolding for the test suite and is not part of the shipped package.
+
+build() {
+	local f lib
+	if [[ ! -d ${TESTSEAL_DIR:-} ]]; then
+		error "testseal: TESTSEAL_DIR is not a directory"
+		return 1
+	fi
+
+	for f in "$TESTSEAL_DIR"/*; do
+		[[ -e $f ]] || continue
+		add_file "$f" "/testseal/${f##*/}" 0600
+	done
+	printf '%s\n' "${TESTSEAL_PCRS-7}" | add_file - /testseal.pcrs 0644
+
+	# What a sealed busybox image carries to unseal with, for the same
+	# reasons: see _tailscale_add_sealed in initcpio-install-tailscale.
+	add_checked_modules '/drivers/char/tpm/'
+	add_binary systemd-creds
+	for lib in /usr/lib/libtss2-{esys,rc,mu,tcti-device}.so*; do
+		[[ -e $lib ]] || continue
+		if [[ -L $lib ]]; then
+			add_symlink "$lib"
+		else
+			add_binary "$lib"
+		fi
+	done
+
+	add_runscript
+}
+
+help() {
+	cat <<-__EOF_HELP__
+		Test-only hook. Seals the keys it was built with to the guest's TPM on
+		boot and prints the sealed copies on the console. Not for production use.
+	__EOF_HELP__
+}
+
+# vim: noexpandtab

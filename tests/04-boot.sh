@@ -39,6 +39,10 @@
 #   sealedpcr  systemd, sealed against PCR 7 before the firmware measured
 #              into it: the boot changes the PCR, so the keys must stay shut
 #              and the node offline -- the PCR binding is real, not advice
+#   sealedpcr7 systemd, sealed to PCR 7 from inside the guest, where the PCR
+#              already holds what the firmware measures: a first boot seals
+#              (tests/initcpio/install/testseal), a second on the same TPM
+#              has to unseal and come online -- the default binding, working
 #
 # The first two register with Tailscale SSH, which is what the setup helper
 # does when left alone. The dropbear scenario is what proves the --no-ssh
@@ -54,7 +58,7 @@
 #   --installed         test /usr/lib/initcpio/... and /usr/bin/setup-initcpio-tailscale
 #                       from the built package instead of the working tree
 #   systemd | busybox | dropbear | kerneltun | dropbeartun | luks |
-#   sealed | sealedbb | sealedpcr
+#   sealed | sealedbb | sealedpcr | sealedpcr7
 #                       boot only the named scenarios (or set BOOT_SCENARIOS)
 # shellcheck source-path=SCRIPTDIR
 set -uo pipefail
@@ -98,9 +102,10 @@ declare -A SC_HOOKS=(
 	[sealed]='base systemd testnet tailscale testuser'
 	[sealedbb]='base udev testnet tailscale testuser'
 	[sealedpcr]='base systemd testnet tailscale testuser'
+	[sealedpcr7]='base systemd testnet tailscale testuser'
 )
 declare -A SC_SUFFIX=([systemd]=sd [busybox]=bb [dropbear]=db [kerneltun]=kt [dropbeartun]=dt [luks]=lk
-	[sealed]=se [sealedbb]=sb [sealedpcr]=sp)
+	[sealed]=se [sealedbb]=sb [sealedpcr]=sp [sealedpcr7]=s7)
 declare -A SC_ROOT=(
 	[systemd]=deadbeef-0000-0000-0000-000000000001
 	[busybox]=deadbeef-0000-0000-0000-000000000002
@@ -112,6 +117,7 @@ declare -A SC_ROOT=(
 	[sealed]=deadbeef-0000-0000-0000-000000000007
 	[sealedbb]=deadbeef-0000-0000-0000-000000000008
 	[sealedpcr]=deadbeef-0000-0000-0000-000000000009
+	[sealedpcr7]=deadbeef-0000-0000-0000-00000000000a
 )
 # Where root= points when it is not the bogus UUID: the luks scenario mounts
 # the mapping its volume unlocks to, which systemd-cryptsetup exempts from the
@@ -132,6 +138,7 @@ declare -A SC_SETUP_ARGS=(
 	[sealed]=''
 	[sealedbb]=''
 	[sealedpcr]=''
+	[sealedpcr7]=''
 )
 # Scenarios sealed with --seal=<value> once registered, each against its own
 # swtpm. Empty binds to the TPM alone: the guest's firmware measures into the
@@ -141,6 +148,12 @@ declare -A SC_SEAL=(
 	[sealed]=''
 	[sealedbb]=''
 	[sealedpcr]=7
+)
+# Scenarios sealed to this PCR list from inside their own guest instead, by a
+# first boot that exists only to seal (seal_in_guest): the one place a PCR
+# list can be sealed against the values the next boot will have.
+declare -A SC_GUEST_SEAL=(
+	[sealedpcr7]=7
 )
 # Scenarios whose node must never come online.
 declare -A SC_OFFLINE=(
@@ -182,6 +195,7 @@ declare -A SC_CONSOLE=(
 	# The refusal itself, which the journal only shows on the console when
 	# forwarded there (SC_APPEND below).
 	[sealedpcr]='tailscaled.service: TPM policy does not match current system state'
+	[sealedpcr7]='Started Tailscale node agent|tailscaled'
 )
 
 # mkinitcpio's init drops into an interactive rescue shell once it gives up on
@@ -199,6 +213,7 @@ declare -A SC_APPEND=(
 	[sealed]=''
 	[sealedbb]="rootdelay=$((BOOT_TIMEOUT + 120))"
 	[sealedpcr]='systemd.journald.forward_to_console=1'
+	[sealedpcr7]=''
 )
 
 USE_INSTALLED=0
@@ -206,13 +221,13 @@ SCENARIOS=()
 for arg in "$@"; do
 	case $arg in
 	--installed) USE_INSTALLED=1 ;;
-	systemd | busybox | dropbear | kerneltun | dropbeartun | luks | sealed | sealedbb | sealedpcr) SCENARIOS+=("$arg") ;;
-	*) die "unknown argument: $arg (expected --installed, systemd, busybox, dropbear, kerneltun, dropbeartun, luks, sealed, sealedbb or sealedpcr)" ;;
+	systemd | busybox | dropbear | kerneltun | dropbeartun | luks | sealed | sealedbb | sealedpcr | sealedpcr7) SCENARIOS+=("$arg") ;;
+	*) die "unknown argument: $arg (expected --installed, systemd, busybox, dropbear, kerneltun, dropbeartun, luks, sealed, sealedbb, sealedpcr or sealedpcr7)" ;;
 	esac
 done
 if ((${#SCENARIOS[@]} == 0)); then
 	# shellcheck disable=SC2206 # a space separated override is the point
-	SCENARIOS=(${BOOT_SCENARIOS:-systemd busybox dropbear kerneltun dropbeartun luks sealed sealedbb sealedpcr})
+	SCENARIOS=(${BOOT_SCENARIOS:-systemd busybox dropbear kerneltun dropbeartun luks sealed sealedbb sealedpcr sealedpcr7})
 fi
 
 has_scenario() {
@@ -230,7 +245,7 @@ uses_dropbear() {
 	return 1
 }
 is_dropbear_sc() { [[ ${SC_HOOKS[$1]} == *testdropbear* ]]; }
-is_sealed_sc() { [[ -v SC_SEAL[$1] ]]; }
+is_sealed_sc() { [[ -v SC_SEAL[$1] || -v SC_GUEST_SEAL[$1] ]]; }
 uses_tpm() {
 	local s
 	for s in "${SCENARIOS[@]}"; do is_sealed_sc "$s" && return 0; done
@@ -311,6 +326,8 @@ tpm_start_host() {
 tpm_start_qemu() {
 	local d
 	d=$(tpm_dir "$1")
+	# A guest-sealed scenario's TPM is first started here, not by --seal.
+	install -d "$d"
 	swtpm socket --tpm2 --tpmstate dir="$d" \
 		--ctrl type=unixio,path="$d/qemu.ctrl" --pid file="$d/qemu.pid" --daemon
 }
@@ -389,6 +406,8 @@ else
 	install -m644 "$REPO_ROOT/tests/initcpio/install/testnet" "$HOOKDIR/install/testnet"
 	install -m644 "$REPO_ROOT/tests/initcpio/install/testuser" "$HOOKDIR/install/testuser"
 	install -m644 "$REPO_ROOT/tests/initcpio/install/testdropbear" "$HOOKDIR/install/testdropbear"
+	install -m644 "$REPO_ROOT/tests/initcpio/install/testseal" "$HOOKDIR/install/testseal"
+	install -m644 "$REPO_ROOT/tests/initcpio/hooks/testseal" "$HOOKDIR/hooks/testseal"
 	install -m644 "$REPO_ROOT/tests/initcpio/hooks/testnet" "$HOOKDIR/hooks/testnet"
 	install -m644 "$REPO_ROOT/tests/initcpio/hooks/testdropbear" "$HOOKDIR/hooks/testdropbear"
 	SETUP_HELPER="$REPO_ROOT/setup-initcpio-tailscale"
@@ -700,7 +719,9 @@ for sc in "${SCENARIOS[@]}"; do
 			grep -qx 'PORT="41641"' "$TS_SETUPDIR/default.env"
 	fi
 
-	is_sealed_sc "$sc" && seal_scenario "$sc"
+	# A guest-sealed scenario stays plain here: run_scenario seals it, once
+	# there is a guest to seal it in.
+	[[ -v SC_SEAL[$sc] ]] && seal_scenario "$sc"
 
 	# Keep this scenario's configuration; $TS_SETUPDIR is shared, so it is put
 	# back immediately before the image that needs it is built.
@@ -1075,6 +1096,10 @@ run_scenario() {
 			-device tpm-tis,tpmdev=tpm0)
 	fi
 
+	if [[ -v SC_GUEST_SEAL[$sc] ]]; then
+		seal_in_guest "$sc" || return 1
+	fi
+
 	group "build the $sc boot image"
 	rm -rf "$TS_SETUPDIR"
 	cp -a "$WORK/state.$sc" "$TS_SETUPDIR"
@@ -1205,6 +1230,117 @@ run_scenario() {
 	wait "$QEMU_PID" 2>/dev/null
 	QEMU_PID=''
 	endgroup
+}
+
+# seal_in_guest <scenario> -- the first of a guest-sealed scenario's two boots.
+#
+# The helper's --seal runs on the machine whose TPM and PCRs the keys are bound
+# to, and here that machine is the guest, which has no helper, no root
+# filesystem and nobody logged in. So the same systemd-creds call --seal makes
+# is made by a hook in a throwaway image (testseal) that holds the plain keys,
+# with the PCRs as this guest's firmware leaves them, and the sealed copies come
+# back over the console. They are installed into the scenario's state the way
+# --seal leaves one, and the image the scenario then boots is built from that
+# by the shipped hook, on the same software TPM: if it comes online, a key
+# sealed to PCR 7 opened at the next boot.
+seal_in_guest() {
+	local sc=$1 pcrs=${SC_GUEST_SEAL[$1]} state="$WORK/state.$1"
+	local keys="$WORK/testseal.$1" img="$WORK/initrd.$1.seal.img"
+	local conf="$WORK/mkinitcpio.$1.seal.conf" console="$WORK/console.$1.seal.log"
+	local f name deadline ok=1
+
+	group "seal $sc to PCR $pcrs inside its guest"
+	install -dm700 "$keys"
+	for f in "$state/tailscaled.state" "$state"/ssh/ssh_host_*_key; do
+		[[ -e $f ]] || continue
+		name=${f##*/}
+		[[ $name == tailscaled.state ]] || name=tailscaled.$name
+		install -m600 "$f" "$keys/$name"
+	done
+
+	cat >"$conf" <<-EOF
+		MODULES=()
+		BINARIES=()
+		FILES=()
+		HOOKS=(base udev testseal)
+		COMPRESSION="cat"
+	EOF
+	if TESTSEAL_DIR="$keys" TESTSEAL_PCRS="$pcrs" mkinitcpio -n -D "$HOOKDIR" -D /usr/lib/initcpio \
+		-c "$conf" -k "$KVER" -g "$img" >"$WORK/mkinitcpio.$sc.seal.log" 2>&1; then
+		pass "$sc: mkinitcpio builds the sealing image"
+	else
+		fail "$sc: mkinitcpio builds the sealing image" "$(tail -40 "$WORK/mkinitcpio.$sc.seal.log")"
+		endgroup
+		return 1
+	fi
+	rm -rf "$keys"
+
+	if ! tpm_start_qemu "$sc"; then
+		fail "$sc: the guest's software TPM starts" 'swtpm did not start'
+		endgroup
+		return 1
+	fi
+
+	# Quiet, so no kernel message lands in the middle of a sealed copy. The
+	# root device never appears, which keeps the guest waiting after the hook
+	# has printed everything, until it is killed below.
+	# shellcheck disable=SC2054 # the commas are QEMU's option syntax
+	qemu-system-x86_64 \
+		-accel "$ACCEL" \
+		-m 1G -smp 2 \
+		-display none -no-reboot \
+		-kernel "$KERNEL" \
+		-initrd "$img" \
+		-append "console=ttyS0 quiet loglevel=0 root=/dev/disk/by-uuid/${SC_ROOT[$sc]} rootdelay=$((BOOT_TIMEOUT + 120))" \
+		-chardev "socket,id=chrtpm,path=$(tpm_dir "$sc")/qemu.ctrl" \
+		-tpmdev emulator,id=tpm0,chardev=chrtpm \
+		-device tpm-tis,tpmdev=tpm0 \
+		-serial "file:$console" \
+		>"$WORK/qemu.$sc.seal.log" 2>&1 &
+	QEMU_PID=$!
+	deadline=$((SECONDS + BOOT_TIMEOUT))
+	while ((SECONDS < deadline)); do
+		grep -q '^TESTSEAL-DONE' "$console" 2>/dev/null && break
+		kill -0 "$QEMU_PID" 2>/dev/null || break
+		sleep 2
+	done
+	kill "$QEMU_PID" 2>/dev/null
+	wait "$QEMU_PID" 2>/dev/null
+	QEMU_PID=''
+	# swtpm goes when its guest does; the second boot starts it again on the
+	# same state, and must not find the first still holding it.
+	tpm_stop "$(tpm_dir "$sc")/qemu.pid"
+
+	if grep -q '^TESTSEAL-DONE' "$console" 2>/dev/null; then
+		pass "$sc: the guest sealed the keys with its own TPM"
+	else
+		fail "$sc: the guest sealed the keys with its own TPM" \
+			"$(printf 'last 40 lines of console:\n%s' "$(tail -40 "$console" 2>/dev/null)")"
+		endgroup
+		return 1
+	fi
+	check_fails "$sc: no key was refused by the guest's TPM" grep '^TESTSEAL-FAILED' "$console"
+	# All zeroes would mean nothing measured into the PCR, and a seal against
+	# it would prove as little as one against no PCR at all.
+	check "$sc: the guest's PCR 7 holds a measurement" \
+		grep -Eq '^TESTSEAL-PCR7 [0-9A-Fa-f]*[1-9A-Fa-f][0-9A-Fa-f]*' "$console"
+
+	for f in "$state/tailscaled.state" "$state"/ssh/ssh_host_*_key; do
+		[[ -e $f ]] || continue
+		name=${f##*/}
+		[[ $name == tailscaled.state ]] || name=tailscaled.$name
+		(umask 077 && tr -d '\r' <"$console" | sed -n "s/^TESTSEAL $name: //p" >"$f.enc")
+		if [[ -s $f.enc ]]; then
+			pass "$sc: the console carried a sealed ${f#"$state"/}"
+		else
+			fail "$sc: the console carried a sealed ${f#"$state"/}" "nothing printed for $name"
+			ok=0
+		fi
+	done
+	sed -i '/^SEAL=/d; /^SEAL_PCRS=/d' "$state/default.env"
+	printf 'SEAL="yes"\nSEAL_PCRS="%s"\n' "$pcrs" >>"$state/default.env"
+	endgroup
+	((ok))
 }
 
 # The real keys this time, sealed by the real helper: the image built from
