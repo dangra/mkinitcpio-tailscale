@@ -796,6 +796,24 @@ if has_scenario sealed; then
 	else
 		fail 'a software TPM starts for the bare --seal' 'swtpm did not start'
 	fi
+
+	# A reseal the TPM refuses must not cost the setup the sealed copies it
+	# had: they still open at boot, and the next image build needs them.
+	enc_sums() { (cd "$TS_SETUPDIR" && sha256sum tailscaled.state.enc ssh/*.enc); }
+	enc_sums >"$WORK/enc.before"
+	if SYSTEMD_TPM2_DEVICE="swtpm:path=$WORK/no-such-tpm" \
+		"$SETUP_HELPER" --seal >"$WORK/seal.notpm.log" 2>&1; then
+		fail 'without a TPM --seal fails' 'it reported success'
+	else
+		pass 'without a TPM --seal fails'
+	fi
+	enc_sums >"$WORK/enc.after"
+	check 'and leaves every sealed copy as it was' \
+		cmp "$WORK/enc.before" "$WORK/enc.after"
+	check 'four sealed copies are still there' \
+		test "$(wc -l <"$WORK/enc.after")" = 4
+	check_fails 'with nothing half-written beside them' \
+		bash -c "compgen -G '$TS_SETUPDIR/*.new' || compgen -G '$TS_SETUPDIR/ssh/*.new'"
 	endgroup
 fi
 
