@@ -792,7 +792,27 @@ if has_scenario sealed; then
 		check 'default.env records PCR 7' 			grep -qx 'SEAL_PCRS="7"' "$TS_SETUPDIR/default.env"
 		check 'default.env has SEAL="yes"' 			grep -qx 'SEAL="yes"' "$TS_SETUPDIR/default.env"
 		check 'the sealed node key opens with the TPM it was sealed to' 			unseals_to tailscaled.state "$TS_SETUPDIR/tailscaled.state"
+		# --check opens the sealed copies, which is how a PCR change since
+		# sealing is found before the reboot that would lose the node. The
+		# rest of its output is about images and presets this host does not
+		# have; only the sealing lines matter here.
+		"$SETUP_HELPER" --check >"$WORK/check.sealed.log" 2>&1 || true
+		check '--check opens the sealed copies with the TPM' \
+			grep -q 'OK .*the sealed copies unseal with the TPM in its current state' "$WORK/check.sealed.log"
 		tpm_stop "$(tpm_dir sealed)/host.pid"
+		SYSTEMD_TPM2_DEVICE="swtpm:path=$WORK/no-such-tpm" \
+			"$SETUP_HELPER" --check >"$WORK/check.shut.log" 2>&1 || true
+		check '--check fails when the TPM would not open them' \
+			grep -q 'FAIL.*tailscaled.state.enc does not unseal' "$WORK/check.shut.log"
+		check_fails 'and does not call them good' \
+			grep -q 'the sealed copies unseal' "$WORK/check.shut.log"
+		check '--check finds the plain node key where it is' \
+			grep -q "OK .*node key present at $TS_SETUPDIR/tailscaled.state\$" "$WORK/check.shut.log"
+		mv "$TS_SETUPDIR/tailscaled.state" "$WORK/state.aside"
+		"$SETUP_HELPER" --check >"$WORK/check.enconly.log" 2>&1 || true
+		mv "$WORK/state.aside" "$TS_SETUPDIR/tailscaled.state"
+		check '--check names the sealed copy when that is all there is' \
+			grep -q "OK .*as its sealed copy only, at $TS_SETUPDIR/tailscaled.state.enc" "$WORK/check.enconly.log"
 	else
 		fail 'a software TPM starts for the bare --seal' 'swtpm did not start'
 	fi
