@@ -586,6 +586,10 @@ if build_image 'base udev tailscale'; then
 	# dlopen()ed by systemd-creds, so add_binary never saw them.
 	check 'S2: libtss2-esys is in the image' in_list usr/lib/libtss2-esys.so.0
 	check 'S2: libtss2-tcti-device is in the image' in_list usr/lib/libtss2-tcti-device.so.0
+	# systemd-creds loads libcrypto at run time as well. Nothing names it: it
+	# rides in as a dependency of libtss2-esys, and this is what notices if a
+	# release of either stops making that true.
+	img_has_glob "$ROOT" 'usr/lib/libcrypto.so.*' 'S2: libcrypto is in the image'
 	img_grep "$ROOT" hooks/tailscale '^_tailscale_unseal\(\)'
 else
 	fail 'S2: mkinitcpio builds' "$(tail -30 "$LOG")"
