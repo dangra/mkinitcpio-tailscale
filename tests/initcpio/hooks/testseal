@@ -1,0 +1,44 @@
+#!/usr/bin/ash
+# shellcheck shell=bash
+# Test-only mkinitcpio runtime hook: seals every key under /testseal to this
+# guest's TPM and prints the result on the console, for tests/04-boot.sh to
+# collect. See tests/initcpio/install/testseal for why it runs in here.
+#
+# Sourced by /init under busybox ash, so it sticks to what busybox accepts.
+# Shebang and lint directive match the shipped runtime hook, for the same
+# reasons.
+#
+# Each line of a sealed copy goes out as 'TESTSEAL <credential>: <base64>', so
+# the test can pick one credential's lines out of everything else on the
+# console; systemd-creds writes its output Base64 encoded, which is also the
+# form the image later loads it in.
+#
+# It is scaffolding for the test suite and is not part of the shipped package.
+
+run_hook() {
+	local f name pcrs i=0
+
+	if [ ! -e /dev/tpmrm0 ]; then
+		modprobe -qa tpm_crb tpm_tis 2>/dev/null
+		while [ ! -e /dev/tpmrm0 ] && [ "$i" -lt 50 ]; do
+			i=$((i + 1))
+			sleep 0.1
+		done
+	fi
+
+	pcrs=$(cat /testseal.pcrs)
+	echo "TESTSEAL-PCR7 $(cat /sys/class/tpm/tpm0/pcr-sha256/7 2>/dev/null)"
+	for f in /testseal/*; do
+		name=${f##*/}
+		if systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs="$pcrs" \
+			--name="$name" "$f" /run/testseal.out; then
+			sed "s/^/TESTSEAL $name: /" /run/testseal.out
+		else
+			echo "TESTSEAL-FAILED $name"
+		fi
+		rm -f /run/testseal.out
+	done
+	echo "TESTSEAL-DONE"
+}
+
+# vim: noexpandtab
