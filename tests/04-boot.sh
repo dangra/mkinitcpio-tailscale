@@ -1394,7 +1394,13 @@ assert_stays_offline() {
 		fail "$sc: the guest refused to unseal with the PCRs changed" \
 			"$(printf 'last 40 lines of console:\n%s' "$(tail -40 "$text" 2>/dev/null)")"
 	fi
-	sleep 60
+	# A boot that can unseal is online within seconds of this point, so half a
+	# minute of watching is ample, and it ends the moment the node shows up.
+	local watch=$((SECONDS + 30))
+	while ((SECONDS < watch)); do
+		node_online "$node" && break
+		sleep 5
+	done
 	check_fails "$sc: the node stays offline" node_online "$node"
 	check_fails "$sc: tailscaled never logged in" grep -q 'Switching ipn state Starting -> Running' "$text"
 }
